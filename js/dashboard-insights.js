@@ -26,7 +26,7 @@
   const { esc, api, qs, store, attr } = NM;
 
   const CSS = `
-.ins-top{display:flex;justify-content:flex-end;margin:-6px 0 10px}
+.ins-top{display:flex;justify-content:flex-end;gap:8px;margin:-6px 0 10px}
 .ins-sec{display:flex;align-items:baseline;gap:10px;margin:22px 0 10px}
 .ins-sec h2{margin:0;font:700 15px var(--font,sans-serif);color:var(--ink);letter-spacing:-.005em}
 .ins-sec p{margin:0;font-size:12.5px;color:var(--ink4)}
@@ -184,7 +184,7 @@
     spinner(el);
     try {
       const { schools: all, groups } = await api('GET', '/api/dashboard/school-summary');
-      const list = school ? all.filter(x => x.school === school) : all;
+      const list = all.filter(x => NM.inScope(x.school, school));   // one school, or every branch of a chosen group
       if (!list.length) { el.innerHTML = '<div class="nm-empty">No schools yet.</div>'; return; }
       const state = { sort: SCHOOL_SORTS[store.get('schools-sort')] ? store.get('schools-sort') : 'behind', all: false, small: false };
       const SHOWN = NM.UI.TABLE_ROWS, days = list[0].recent_days;
@@ -300,12 +300,13 @@
       mounts: { gender: [NM.mountGender], timing: [NM.mountTiming], reach: [NM.mountReminderReach] } },
   ];
 
-  NM.mountInsights = async function (el, { aiIntro } = {}) {
+  // ppt: show "Download school report (PPT)" (admin; js/dashboard-school-ppt.js).
+  NM.mountInsights = async function (el, { aiIntro, ppt } = {}) {
     if (!el) return;
     await NM.ready();
     const multi = (NM.cat.schools || []).length > 1;
     const sec = (title, text) => `<div class="ins-sec"><h2>${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}</div>`;
-    el.innerHTML = `${multi ? '<div class="ins-top"><button type="button" class="nm-btn sm" data-f="export">Download schools summary (CSV)</button></div>' : ''}
+    el.innerHTML = `${multi || ppt ? `<div class="ins-top">${ppt ? '<button type="button" class="nm-btn sm pri" data-f="ppt">Download school report (PPT)</button>' : ''}${multi ? '<button type="button" class="nm-btn sm" data-f="export">Download schools summary (CSV)</button>' : ''}</div>` : ''}
       <div class="ov-summary" id="nm-kpis" data-mount="kpis"></div>
       ${sec('This week', 'The last 7 days against the 7 before.')}
       <div id="nm-pace" data-mount="pace"></div>
@@ -339,6 +340,7 @@
     };
     el.querySelectorAll('.ov-tab').forEach(b => b.addEventListener('click', () => open(b.dataset.tab)));
     if (multi) el.querySelector('[data-f="export"]').addEventListener('click', () => NM.exportSchools());
+    if (ppt) el.querySelector('[data-f="ppt"]').addEventListener('click', () => NM.downloadSchoolPpt ? NM.downloadSchoolPpt() : NM.toast('The report builder is still loading. Try again in a moment.', 'error'));
     await open(store.get('ins-tab', TABS[0].id));
   };
 })();

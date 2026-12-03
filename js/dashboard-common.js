@@ -570,7 +570,7 @@ body.nm-modal-open .overlay.open{z-index:2600}
   NM.exportSchools = async function () {
     try {
       const { schools } = await api('GET', '/api/dashboard/school-summary');
-      const list = NM.scope.school ? schools.filter(x => x.school === NM.scope.school) : schools;
+      const list = schools.filter(x => NM.inScope(x.school));
       downloadCsv([['School', 'Registered', 'Completed', 'In progress', 'Not started', 'Completion %', 'Target %', 'Need follow-up']]
         .concat(list.map(x => [x.school, x.total, x.completed, x.in_progress, x.not_started, x.completion_pct, x.target_pct, x.follow_up])), 'schools');
     } catch (e) { toast('Export failed: ' + e.message, 'error'); }
@@ -605,6 +605,9 @@ body.nm-modal-open .overlay.open{z-index:2600}
       } catch (err) { toast(err.message, 'error'); b.disabled = false; b.textContent = 'Send emails'; }
     });
   };
+
+  NM.modal = modal;
+  NM.toast = toast;
 
   /* ── change own password (all three dashboards) ─────────────────── */
   NM.changePassword = function () {
@@ -1121,27 +1124,51 @@ body.nm-modal-open .overlay.open{z-index:2600}
       if (!el.getClientRects().length) return remountWhenShown(el);
       remount(el);
     });
-    document.querySelectorAll('.nm-multi-only').forEach(x => { x.style.display = NM.scope.school ? 'none' : ''; });
+    syncMultiOnly();
     document.querySelectorAll('.nm-scope').forEach(x => { if (x.value !== NM.scope.school) x.value = NM.scope.school; });
     if (typeof window.nmOnScope === 'function') { try { window.nmOnScope(NM.scope.school); } catch (e) { console.warn('[scope]', e); } }
     document.dispatchEvent(new CustomEvent('nm:scope', { detail: { school: NM.scope.school } }));
   };
+  /* ── school groups in the browser ───────────────────────────────── */
+  // A scope is one school, or a school group: "A" stands for its branches
+  // A1, A2, A3 (the server resolves it the same way, dashboard-api
+  // _userSchools). The catalogue maps each school to its group.
+  const groupOf = (school) => ((NM.cat && NM.cat.school_groups) || {})[school] || '';
+  NM.isGroupScope = (scope = NM.scope.school) => !!scope && Object.values((NM.cat && NM.cat.school_groups) || {}).includes(scope);
+  NM.inScope = (school, scope = NM.scope.school) => !scope || school === scope || groupOf(school) === scope;
+  // More than one school in view: no school chosen, or a group chosen.
+  const multiInView = () => !NM.scope.school || NM.isGroupScope();
+  /* <option>s for a school picker: each group (itself selectable, as "all
+     branches") with its branches under it, then the other schools.
+     withGroups: false lists schools and branches only. */
+  NM.schoolOptions = function (schools, { withGroups = true } = {}) {
+    const list = (schools || []).slice().sort((a, b) => a.localeCompare(b));
+    const opt = (v, label) => `<option value="${esc(v)}">${esc(label || v)}</option>`;
+    const groups = [...new Set(list.map(groupOf).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    const solo = list.filter(x => !groupOf(x));
+    return groups.map(g => {
+      const br = list.filter(x => groupOf(x) === g);
+      return `<optgroup label="${esc(g)}">${withGroups ? opt(g, `${g} — all ${br.length} branch${br.length === 1 ? '' : 'es'}`) : ''}${br.map(x => opt(x)).join('')}</optgroup>`;
+    }).join('') + (groups.length && solo.length ? `<optgroup label="Other schools">${solo.map(x => opt(x)).join('')}</optgroup>` : solo.map(x => opt(x)).join(''));
+  };
+  const syncMultiOnly = () => document.querySelectorAll('.nm-multi-only').forEach(x => { x.style.display = multiInView() ? '' : 'none'; });
+
   // A school picker for users with more than one school. Hidden otherwise.
   let _scopeHost = null;
   NM.mountScopeSwitch = async function (host) {
     if (!host) return;
     _scopeHost = host;
     await NM.ready();
-    const schools = (NM.cat.schools || []).slice().sort((a, b) => a.localeCompare(b));
+    const schools = NM.cat.schools || [];
     const saved = store.get('scope', '');
-    NM.scope.school = schools.includes(saved) ? saved : '';
+    NM.scope.school = schools.includes(saved) || NM.isGroupScope(saved) ? saved : '';
     if (schools.length < 2) { NM.scope.school = ''; host.innerHTML = ''; return; }
-    host.innerHTML = `<label class="nm-scope-wrap"><span>Showing</span><select class="nm-scope" aria-label="Choose a school">
-      <option value="">All ${schools.length} schools</option>${schools.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('')}</select></label>`;
+    host.innerHTML = `<label class="nm-scope-wrap"><span>Showing</span><select class="nm-scope" aria-label="Choose a school or school group">
+      <option value="">All ${schools.length} schools</option>${NM.schoolOptions(schools)}</select></label>`;
     const sel = host.querySelector('select');
     sel.value = NM.scope.school;
     sel.addEventListener('change', () => NM.setScope(sel.value));
-    document.querySelectorAll('.nm-multi-only').forEach(x => { x.style.display = NM.scope.school ? 'none' : ''; });
+    syncMultiOnly();
   };
 
   /* After school names change (Merge schools): reload the catalogue, rebuild
@@ -1276,8 +1303,8 @@ body.nm-modal-open .overlay.open{z-index:2600}
     let G;
     try { const r = await api('GET', '/api/dashboard/school-summary'); list = r.schools; G = r.groups; }
     catch (e) { el.innerHTML = `<div class="nm-empty">${esc(e.message)}</div>`; return; }
-    // The school chosen in the top bar narrows the page to that school.
-    if (NM.scope.school) list = list.filter(x => x.school === NM.scope.school);
+    // The school (or school group) chosen in the top bar narrows the page.
+    list = list.filter(x => NM.inScope(x.school));
     if (!list.length) { el.innerHTML = '<div class="nm-empty">No schools are assigned to your account yet.</div>'; return; }
     let cur = list.find(x => x.school === (opts.school || NM.scope.school)) || list[0];
     const tone = (x) => ({ met: 'ok', behind: 'warn', far_behind: 'bad' }[x.standing] || '');   // standing is decided by the server
