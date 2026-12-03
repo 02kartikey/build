@@ -436,7 +436,10 @@ const _CSP =
    and it is not server code: anything the server process itself has loaded,
    and any .js that uses CommonJS / Node APIs (require, module.exports,
    process.env). That covers both the repo layout and a flat deploy where
-   browser modules sit next to server.js, with no hand-kept file list. */
+   browser modules sit next to server.js, with no hand-kept file list.
+   Exception: third-party browser bundles in js/vendor/ ship a UMD wrapper
+   that mentions require/module.exports, so they are listed by name. */
+const _VENDOR_JS = new Set(['pptxgen.bundle.js']);
 const _PUBLIC_EXT = new Set(['.html', '.js', '.mjs', '.css', '.png', '.jpg', '.jpeg', '.svg', '.ico', '.woff', '.woff2', '.ttf']);
 const _publicCache = new Map();
 function _isPublicFile(file) {
@@ -446,6 +449,7 @@ function _isPublicFile(file) {
   if (path.relative(__dirname, file).split(path.sep).some(seg => seg.startsWith('.') || seg === 'node_modules')) return false;
   if (ext !== '.js' && ext !== '.mjs') return true;
   if (require.cache[file]) return false;                       // loaded by this server process
+  if (_VENDOR_JS.has(name)) return true;
   let st; try { st = fs.statSync(file); } catch (_) { return false; }
   const hit = _publicCache.get(file);
   if (hit && hit.mtime === st.mtimeMs) return hit.ok;
