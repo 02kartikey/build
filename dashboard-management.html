@@ -521,7 +521,7 @@ function refreshCurrent(){if(_curSection==='dashboard')NM.showFlow(true);else if
 window.nmOpenSchool=function(name){NM.schoolPick=name;show('schoolview');};
 window.nmOnScope=function(){if(_curSection!=='overview'&&_curSection!=='dashboard')show(_curSection);};
 // The school chosen in the top bar applies to every page: lists of schools keep only that one.
-function _inScope(list){const sc=NM.scope&&NM.scope.school;return sc?list.filter(s=>s.school===sc):list;}
+function _inScope(list){return list.filter(s=>NM.inScope(s.school));}
 
 
 // Target standing comes from the server (/school-summary and /schools give

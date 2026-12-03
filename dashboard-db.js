@@ -131,6 +131,71 @@ function _perms(v) {
   try { return JSON.parse(v || '{}'); } catch { return {}; }
 }
 
+/* ── Staff school access ─────────────────────────────────────────────
+   dashboard_user_schools holds what an admin assigned: school names, and
+   group names ("ABPS" = every school in that group, see school_groups). A
+   name merged away (school_merges) is saved as the merged school. Access is
+   the assigned schools plus every branch of each assigned group, read fresh
+   on each request so a merge or a new branch applies at once. */
+async function _canonicalSchools(list) {
+  const out = new Map();
+  // A group name is saved in the group's own spelling ("alpha group" → "Alpha Group").
+  const groupNames = new Map([...new Set((await getSchoolGroups()).values())].map(g => [match.normSchool(g), g]));
+  for (const raw of Array.isArray(list) ? list : []) {
+    const name = _cleanName(raw);
+    if (!name) continue;
+    const merged = groupNames.get(match.normSchool(name)) || await mergedSchoolOf(name);
+    const k = match.normSchool(merged);
+    if (k && !out.has(k)) out.set(k, merged);
+  }
+  return [...out.values()];
+}
+// Display name for each school key: the students' spelling, else the
+// registry's; null when no student or registry entry has that school.
+async function _schoolNamesByKey(keys) {
+  if (!keys.length) return new Map();
+  const rows = await pg.many(
+    `SELECT k, COALESCE(
+        (SELECT MIN(s.school) FROM students s WHERE ${match.sqlNormSchool('s.school')} = k),
+        (SELECT MIN(r.name::text) FROM schools_registry r WHERE ${match.sqlNormSchool('r.name')} = k)) AS name
+       FROM unnest($1::text[]) AS k`, [keys]);
+  return new Map(rows.map(r => [r.k, r.name]));
+}
+/* userIds → Map(id → { assigned, schools, groups }). `groups` maps each
+   assigned group name to its branches. */
+async function _accessFor(userIds) {
+  const ids = [...new Set(userIds)];
+  const out = new Map(ids.map(id => [id, { assigned: [], schools: [], groups: {} }]));
+  if (!ids.length) return out;
+  const rows = await pg.many('SELECT user_id, school::text AS school FROM dashboard_user_schools WHERE user_id = ANY($1) ORDER BY school', [ids]);
+  const groups = await getSchoolGroups();
+  const byGroup = new Map();   // normalised group name → [school_key]
+  for (const [key, g] of groups) {
+    const gk = match.normSchool(g);
+    if (!byGroup.has(gk)) byGroup.set(gk, []);
+    byGroup.get(gk).push(key);
+  }
+  // Keys to name: every branch of an assigned group, and the group name
+  // itself (it is also a school only if students or the registry have it).
+  const keys = new Set();
+  for (const r of rows) {
+    const gk = match.normSchool(r.school);
+    if (byGroup.has(gk)) { keys.add(gk); byGroup.get(gk).forEach(k => keys.add(k)); }
+  }
+  const names = await _schoolNamesByKey([...keys]);
+  for (const r of rows) {
+    const a = out.get(r.user_id);
+    a.assigned.push(r.school);
+    const seen = new Set(a.schools.map(x => match.normSchool(x)));
+    const add = (n) => { const k = match.normSchool(n); if (k && !seen.has(k)) { seen.add(k); a.schools.push(n); } };
+    const gk = match.normSchool(r.school);
+    if (!byGroup.has(gk) || names.get(gk)) add(r.school);
+    const branches = (byGroup.get(gk) || []).map(k => names.get(k) || k).sort((x, y) => x.localeCompare(y));
+    if (branches.length) { a.groups[r.school] = branches; branches.forEach(add); }
+  }
+  return out;
+}
+
 /* ══════════════════════════════════════════════════════════════════
    AUTH
 ══════════════════════════════════════════════════════════════════ */
@@ -170,9 +235,9 @@ async function login(email, password) {
     await c.query('UPDATE dashboard_users SET last_login = $1 WHERE id = $2', [now, user.id]);
   });
 
-  const schoolsRows = await pg.many('SELECT school FROM dashboard_user_schools WHERE user_id = $1', [user.id]);
-  const schools = schoolsRows.map(r => r.school);
-  return { token, user: { id: user.id, name: user.name, email: user.email, role: user.role, schools, permissions: _perms(user.permissions) } };
+  const acc = (await _accessFor([user.id])).get(user.id);
+  return { token, user: { id: user.id, name: user.name, email: user.email, role: user.role,
+    schools: acc.schools, assigned: acc.assigned, groups: acc.groups, permissions: _perms(user.permissions) } };
 }
 
 /* Every request reads the session from the database (one indexed lookup), so
@@ -189,10 +254,10 @@ async function verifyToken(token) {
     [token, now]
   );
   if (!session || !session.active) return null;
-  const schoolsRows = await pg.many('SELECT school FROM dashboard_user_schools WHERE user_id = $1', [session.user_id]);
+  const acc = (await _accessFor([session.user_id])).get(session.user_id);
   const user = {
-    id: session.user_id, name: session.name, email: session.email,
-    role: session.role, schools: schoolsRows.map(r => r.school), permissions: _perms(session.permissions),
+    id: session.user_id, name: session.name, email: session.email, role: session.role,
+    schools: acc.schools, assigned: acc.assigned, groups: acc.groups, permissions: _perms(session.permissions),
   };
   return user;
 }
@@ -220,12 +285,10 @@ async function listUsers() {
   const users = await pg.many(
     'SELECT id, name, email, role, active, permissions, created_at, last_login FROM dashboard_users ORDER BY created_at DESC'
   );
-  const out = [];
-  for (const u of users) {
-    const schoolsRows = await pg.many('SELECT school FROM dashboard_user_schools WHERE user_id = $1', [u.id]);
-    out.push({ ...u, permissions: _perms(u.permissions), schools: schoolsRows.map(r => r.school) });
-  }
-  return out;
+  // `schools` is what was assigned (group names included); `groups` lists
+  // each assigned group's branches, which the user can see too.
+  const acc = await _accessFor(users.map(u => u.id));
+  return users.map(u => ({ ...u, permissions: _perms(u.permissions), schools: acc.get(u.id).assigned, groups: acc.get(u.id).groups }));
 }
 
 async function createUser({ name, email, password, role, schools = [], permissions = {} }) {
@@ -237,10 +300,10 @@ async function createUser({ name, email, password, role, schools = [], permissio
      role || 'counsellor', JSON.stringify(permissions || {}), new Date().toISOString()]
   );
   const userId = row.id;
-  for (const s of schools) {
-    if (s) await pg.exec(
+  for (const s of await _canonicalSchools(schools)) {
+    await pg.exec(
       'INSERT INTO dashboard_user_schools (user_id, school) VALUES ($1,$2) ON CONFLICT (user_id, school) DO NOTHING',
-      [userId, String(s).trim()]
+      [userId, s]
     );
   }
   return userId;
@@ -260,11 +323,12 @@ async function updateUser({ id, name, email, password, role, active, schools, pe
     await pg.exec(`UPDATE dashboard_users SET ${fields.join(', ')} WHERE id = $${n}`, vals);
   }
   if (Array.isArray(schools)) {
+    const list = await _canonicalSchools(schools);
     await pg.exec('DELETE FROM dashboard_user_schools WHERE user_id = $1', [id]);
-    for (const s of schools) {
-      if (s) await pg.exec(
+    for (const s of list) {
+      await pg.exec(
         'INSERT INTO dashboard_user_schools (user_id, school) VALUES ($1,$2) ON CONFLICT (user_id, school) DO NOTHING',
-        [id, String(s).trim()]
+        [id, s]
       );
     }
   }
@@ -377,25 +441,14 @@ async function getStudentsBySchool(schools, opts = {}) {
 async function listCounsellorsForSchools(schools) {
   const list = (schools || []).map(s => match.normSchool(s));
   if (!list.length) return [];
-  const ph = list.map((_, i) => `$${i + 1}`).join(',');
-  const rows = await pg.many(
-    `SELECT DISTINCT u.id, u.name, u.email, u.last_login, u.active
-     FROM dashboard_users u
-     JOIN dashboard_user_schools us ON us.user_id = u.id
-     WHERE u.role = 'counsellor' AND u.active = TRUE
-       AND ${match.sqlNormSchool('us.school')} IN (${ph})
-     ORDER BY u.name`,
-    list
-  );
-  const out = [];
-  for (const r of rows) {
-    const srows = await pg.many('SELECT school FROM dashboard_user_schools WHERE user_id = $1 ORDER BY school', [r.id]);
-    out.push({
-      id: r.id, name: r.name, email: r.email, last_login: r.last_login,
-      schools: srows.map(x => x.school).filter(s => list.includes(match.normSchool(s))),
-    });
-  }
-  return out;
+  // Counsellors whose access (assigned schools and their groups' branches)
+  // overlaps these schools; each listed with the overlapping schools.
+  const rows = await pg.many(`SELECT id, name, email, last_login FROM dashboard_users
+                               WHERE role = 'counsellor' AND active = TRUE ORDER BY name`);
+  const acc = await _accessFor(rows.map(r => r.id));
+  return rows.map(r => ({ id: r.id, name: r.name, email: r.email, last_login: r.last_login,
+    schools: acc.get(r.id).schools.filter(s => list.includes(match.normSchool(s))) }))
+    .filter(c => c.schools.length);
 }
 
 async function countStudentsFiltered(schools, opts = {}) {
@@ -494,11 +547,12 @@ const WELLBEING_AREAS = Object.freeze([
 const WELLBEING_OTHER = Object.freeze({ key: 'other', label: 'Earlier version', title: 'Earlier version of the wellbeing test', description: 'Reports from an earlier version of the wellbeing test, which used different areas.' });
 // The four assessment parts, as the dashboards name them. `views` are the
 // analytics dimensions the drill-down dashboard offers for each part.
+// `status`: the report-summary field holding the part's level (SUMMARY_STATUS).
 const PARAMETERS = Object.freeze([
-  { key: 'personality', label: 'Personality', module: 'NMAP', description: 'Personality assessment (9 traits).', views: ['personality_top', 'personality_level'] },
-  { key: 'aptitude', label: 'Aptitude', module: 'DAAB', description: 'Aptitude tests (all 8 abilities finished).', views: ['aptitude_top', 'aptitude_level'] },
-  { key: 'career', label: 'Career interest', module: 'CPI', description: 'Career interest inventory.', views: ['career_area', 'stream'] },
-  { key: 'seaa', label: 'SEAA', module: 'SEAA', description: 'Social, emotional and academic adjustment (wellbeing).', views: ['seaa_concern', 'wellbeing_need'] },
+  { key: 'personality', label: 'Personality', module: 'NMAP', status: 'personality_status', description: 'Personality assessment (9 traits).', views: ['personality_top', 'personality_level'] },
+  { key: 'aptitude', label: 'Aptitude', module: 'DAAB', status: 'aptitude_status', description: 'Aptitude tests (all 8 abilities finished).', views: ['aptitude_top', 'aptitude_level'] },
+  { key: 'career', label: 'Career interest', module: 'CPI', status: 'interest_status', description: 'Career interest inventory.', views: ['career_area', 'stream'] },
+  { key: 'seaa', label: 'SEAA', module: 'SEAA', status: 'seaa_status', description: 'Social, emotional and academic adjustment (wellbeing).', views: ['seaa_concern', 'wellbeing_need'] },
 ]);
 /* SEAA concern groups. A student's areas in the needs-support band give one
    combination; one or two areas is "Need intervention", all three is
@@ -608,7 +662,9 @@ async function listSchoolNames() {
   const suggestions = match.likelyDuplicateGroups(names.map(n => n.name))
     .map(g => g.map(n => keyOf.get(n)))
     .sort((a, b) => b.length - a.length);
-  return { names, groups: [...new Set(groups.values())].sort((a, b) => a.localeCompare(b)), suggestions };
+  // Merged-away spellings, so a dialog can show what one now stands for.
+  const merged = Object.fromEntries((await pg.many('SELECT name_key, school FROM school_merges')).map(r => [r.name_key, r.school]));
+  return { names, groups: [...new Set(groups.values())].sort((a, b) => a.localeCompare(b)), suggestions, merged };
 }
 
 /* Merge school names into one school. Rewrites, in one transaction:
@@ -617,11 +673,33 @@ async function listSchoolNames() {
    then records the merged-away spellings for later registrations and
    sign-ins, and sets or clears the school's group. Refuses (409) when two
    students would end up sharing a Unique School ID at the merged school. */
-async function mergeSchools({ names, school, group, userId }) {
-  const target = _cleanName(school), grp = _cleanName(group);
+/* Group schools as branches of a larger school ("A1", "A2", "A3" are part
+   of "A"). Every school keeps its own name and students; only the grouping
+   changes. An empty group takes the ticked schools out of any group. */
+async function groupSchools({ names, group, userId }) {
+  const grp = _cleanName(group), gKey = match.normSchool(grp);
+  const keys = [...new Set((names || []).map(n => match.normSchool(n)).filter(Boolean))];
+  if (!keys.length) throw _badRequest('Tick at least one school.');
+  if (gKey && keys.includes(gKey)) throw _badRequest(`"${grp}" is one of the ticked schools. Name the larger school they belong to, or untick it.`);
+  // One spelling per group: reuse the group's existing spelling if it differs only in case or spacing.
+  const existing = [...new Set((await getSchoolGroups()).values())].find(g => match.normSchool(g) === gKey);
+  const name = existing || grp;
+  await pg.tx(async (c) => {
+    if (!gKey) return c.query('DELETE FROM school_groups WHERE school_key = ANY($1)', [keys]);
+    await c.query(`INSERT INTO school_groups (school_key, group_name, updated_by) SELECT k, $2, $3 FROM unnest($1::text[]) AS k
+                   ON CONFLICT (school_key) DO UPDATE SET group_name = EXCLUDED.group_name, updated_at = now(), updated_by = EXCLUDED.updated_by`,
+      [keys, name, userId || null]);
+  });
+  return { group: gKey ? name : null, schools: keys.length };
+}
+
+/* Merge spellings of ONE school into one name. The merged school stays in
+   its group: the kept name's group, else the group of a merged-away
+   spelling. Grouping several schools under a larger one is groupSchools(). */
+async function mergeSchools({ names, school, userId }) {
+  const target = _cleanName(school);
   const tKey = match.normSchool(target);
   if (!tKey) throw _badRequest('Enter the school name to merge into.');
-  if (grp && match.normSchool(grp) === tKey) throw _badRequest('A school cannot be part of itself. Leave "Part of" empty, or name the larger school.');
   const keys = new Set((names || []).map(n => match.normSchool(n)).filter(Boolean));
   if (!keys.size) throw _badRequest('Tick at least one school name.');
   keys.add(tKey);
@@ -693,16 +771,16 @@ async function mergeSchools({ names, school, group, userId }) {
     const repoint = (await q('SELECT name_key, school FROM school_merges')).rows.filter(r => keys.has(match.normSchool(r.school))).map(r => r.name_key);
     if (repoint.length) await q('UPDATE school_merges SET school = $1 WHERE name_key = ANY($2)', [target, repoint]);
 
-    // 7. Group: set it, or clear it when "Part of" is empty.
+    // 7. Group: the merged school keeps the group it or a merged spelling had.
+    const had = (await q('SELECT school_key, group_name FROM school_groups WHERE school_key = ANY($1)', [[...keys]])).rows;
+    const grp = (had.find(r => r.school_key === tKey) || had[0] || {}).group_name || null;
     if (otherKeys.length) await q('DELETE FROM school_groups WHERE school_key = ANY($1)', [otherKeys]);
     if (grp) {
       await q(`INSERT INTO school_groups (school_key, group_name, updated_by) VALUES ($1, $2, $3)
                ON CONFLICT (school_key) DO UPDATE SET group_name = EXCLUDED.group_name, updated_at = now(), updated_by = EXCLUDED.updated_by`,
         [tKey, grp, userId || null]);
-    } else {
-      await q('DELETE FROM school_groups WHERE school_key = $1', [tKey]);
     }
-    return { school: target, group: grp || null, names_merged: otherKeys.length, students_moved: moved };
+    return { school: target, group: grp, names_merged: otherKeys.length, students_moved: moved };
   });
   return result;
 }
@@ -818,6 +896,107 @@ async function getModuleTiming(schools, { predicate = null } = {}) {
     });
   }
   return out;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+   SCHOOL REPORT (PowerPoint, admin)
+   Everything the school deck shows, for one school or branch, from the same
+   student facts and definitions as every dashboard panel. The school and each
+   of its classes get the same profile: status counts, completion against the
+   target (TARGET_STANDINGS), level bands per part (PARAMETERS ×
+   SUMMARY_STATUS), SEAA levels (SEAA_LEVELS) and areas, and top career
+   interests. Labels travel with the data so the deck hardcodes none of them.
+   year: an academic start year, 'all', or null for the latest year with data.
+══════════════════════════════════════════════════════════════════ */
+async function getSchoolReport(school, { year = null } = {}) {
+  const all = await getStudentFacts([school]);
+  const years = [...new Set(all.map(f => f.academic_year).filter(y => y != null))].sort((a, b) => a - b);
+  const sel = year === 'all' ? null : (year != null ? year : (years.length ? years[years.length - 1] : null));
+  const facts = sel == null ? all : all.filter(f => f.academic_year === sel);
+  const pct = (n, d) => d ? Math.round(n / d * 100) : 0;
+  const target = (await getSettingsMap([school])).forSchool(school).completion_target_pct;
+  const g = _groupIndex([school], await getSchoolGroups()).get(match.normSchool(school));
+  const BANDS = [_core.SUMMARY_STATUS.STRONG, _core.SUMMARY_STATUS.DEVELOPING, _core.SUMMARY_STATUS.SUPPORT];
+  const levelOf = new Map(SEAA_CONCERNS.map(c => [c.key, c.level]));
+
+  // One profile, used for the school and for each class, so the two agree.
+  const profile = (list) => {
+    const done = list.filter(f => f.status === 'completed');
+    const n = (st) => list.filter(f => f.status === st).length;
+    const careers = new Map();
+    for (const f of done) if (f.top_interest) careers.set(f.top_interest, (careers.get(f.top_interest) || 0) + 1);
+    const p = {
+      registered: list.length, completed: done.length, in_progress: n('in_progress'), not_started: n('not_started'),
+      completion_pct: pct(done.length, list.length),
+      // Level of each part for completed students: counts per band (Strength, Developing, Support Needed).
+      results: Object.fromEntries(PARAMETERS.map(x => {
+        const has = done.filter(f => BANDS.includes(f[x.status]));
+        return [x.key, Object.assign({ assessed: has.length }, Object.fromEntries(BANDS.map(b => [b, has.filter(f => f[x.status] === b).length])))];
+      })),
+      seaa: {
+        assessed: list.filter(f => !!f.seaa_scores).length,
+        intervention: list.filter(f => levelOf.get(f.seaa_concern) === 'intervention').length,
+        critical: list.filter(f => levelOf.get(f.seaa_concern) === 'critical').length,
+        areas: WELLBEING_AREAS.map(a => {
+          const inArea = list.filter(f => (f.seaa_support || []).some(x => x.key === a.key));
+          return { key: a.key, label: a.label, title: a.title, count: inArea.length,
+                   critical: inArea.filter(f => levelOf.get(f.seaa_concern) === 'critical').length, list: inArea };
+        }),
+      },
+      careers: [...careers.entries()].map(([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)),
+    };
+    p.standing = targetStanding(p.completion_pct, target);
+    return p;
+  };
+
+  const classes = new Map();
+  for (const f of facts) {
+    if (!classes.has(f.class_key)) classes.set(f.class_key, { key: f.class_key, label: f.class_label, order: f.class_order, list: [] });
+    classes.get(f.class_key).list.push(f);
+  }
+  const by_class = [...classes.values()].sort((a, b) => a.order - b.order || a.label.localeCompare(b.label))
+    .map(c => Object.assign({ key: c.key, label: c.label }, profile(c.list)));
+  const school_p = profile(facts);
+  // Class counts for a subset of students (target groups on the solution slides).
+  const countByClass = (list) => by_class.map(c => ({ label: c.label, count: list.filter(f => f.class_key === c.key).length })).filter(c => c.count);
+  const strip = (pr) => { pr.seaa.areas.forEach(a => delete a.list); return pr; };
+  const seaa = Object.assign({}, school_p.seaa, {
+    intervention_classes: countByClass(facts.filter(f => levelOf.get(f.seaa_concern) === 'intervention')),
+    critical_classes: countByClass(facts.filter(f => levelOf.get(f.seaa_concern) === 'critical')),
+    areas: school_p.seaa.areas.map(a => ({ key: a.key, label: a.label, title: a.title, count: a.count, critical: a.critical, classes: countByClass(a.list) })),
+  });
+
+  // Year on year (every year, whatever year is selected): share of completed
+  // students at Developing or Strength in each part.
+  const yearly = years.map(y => {
+    const list = all.filter(f => f.academic_year === y && f.status === 'completed');
+    const cls = [...new Map(list.map(f => [f.class_key, f])).values()].sort((a, b) => a.class_order - b.class_order).map(f => f.class_label);
+    const row = { year: y, label: academicYearLabel(y), completed: list.length, classes: cls };
+    for (const x of PARAMETERS) {
+      const has = list.filter(f => BANDS.includes(f[x.status]));
+      row[x.key] = has.length ? pct(has.filter(f => f[x.status] !== _core.SUMMARY_STATUS.SUPPORT).length, has.length) : null;
+    }
+    return row;
+  }).filter(y => y.completed);
+
+  const dates = (k) => facts.map(f => f[k]).filter(Boolean).map(d => new Date(d).getTime()).filter(Number.isFinite);
+  const starts = dates('registered_at'), ends = dates('generated_at').concat(dates('last_activity'));
+  // School totals: the profile without its per-part detail, which has its own fields.
+  const { careers, results } = school_p;
+  const totals = Object.fromEntries(Object.entries(school_p).filter(([k]) => !['seaa', 'careers', 'results'].includes(k)));
+  return {
+    school, group: g && g.grouped ? g.org : null,
+    year: sel, year_label: sel == null ? 'All years' : academicYearLabel(sel),
+    years: years.map(y => ({ year: y, label: academicYearLabel(y) })),
+    period: { from: starts.length ? new Date(Math.min(...starts)).toISOString() : null,
+              to: ends.length ? new Date(Math.max(...ends)).toISOString() : null },
+    parameters: PARAMETERS.map(x => ({ key: x.key, label: x.label })), bands: BANDS, standings: TARGET_STANDINGS,
+    seaa_levels: SEAA_LEVELS,
+    totals: Object.assign(totals, { target_pct: target }),
+    results, seaa, careers, yearly,
+    by_class: by_class.map(strip),
+    alerts: (await getAlerts([school], { facts })).alerts || [],
+  };
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -956,8 +1135,8 @@ async function runDueSchedules(run) {
 async function _userById(id) {
   const u = await pg.one('SELECT id, name, email, role, active, permissions FROM dashboard_users WHERE id = $1', [id]);
   if (!u) return null;
-  const schools = await pg.many('SELECT school FROM dashboard_user_schools WHERE user_id = $1', [id]);
-  return { id: u.id, name: u.name, email: u.email, role: u.role, active: u.active, schools: schools.map(r => r.school), permissions: _perms(u.permissions) };
+  const acc = (await _accessFor([id])).get(id);
+  return { id: u.id, name: u.name, email: u.email, role: u.role, active: u.active, schools: acc.schools, permissions: _perms(u.permissions) };
 }
 // Emails that already received a reminder in the last `days` days.
 async function recentlyReminded(emails, days) {
@@ -2394,6 +2573,12 @@ function targetStanding(pct, target) {
   if (target == null) return null;
   return pct >= target ? 'met' : pct < target * TARGET_FAR_BEHIND_SHARE ? 'far_behind' : 'behind';
 }
+// How each standing is named in reports.
+const TARGET_STANDINGS = Object.freeze({
+  met: { label: 'On target', description: 'Completion has reached the target.' },
+  behind: { label: 'Behind target', description: 'Completion is below the target.' },
+  far_behind: { label: 'Far behind target', description: `Completion is below ${Math.round(TARGET_FAR_BEHIND_SHARE * 100)}% of the target.` },
+});
 
 /* ── Pace and momentum (Insights) ───────────────────────────────────
    Rolling windows ending now: "this week" is the last 7 days. */
@@ -2794,7 +2979,8 @@ module.exports = {
   FOLLOWUP_TYPES, listFollowups, createFollowup, setFollowupDone, deleteFollowup,
   WELLBEING_AREAS, WELLBEING_OTHER, wellbeingAreaOf, APP_TIMEZONE, SMALL_SCHOOL_MAX_STUDENTS,
   PARAMETERS, SEAA_CONCERNS, SEAA_LEVELS, academicYearOf, academicYearLabel, ACADEMIC_YEAR_START_MONTH,
-  getSchoolGroups, groupIndex: _groupIndex, mergedSchoolOf, listSchoolNames, mergeSchools, getFlowStructure, schoolsOfBranch,
+  getSchoolReport,
+  getSchoolGroups, groupIndex: _groupIndex, mergedSchoolOf, listSchoolNames, mergeSchools, groupSchools, getFlowStructure, schoolsOfBranch,
   getSettingsMap, saveSettings, SETTINGS_SCHEMA, classGroupOf,
   getReportPdfDataBatch,
 };

@@ -132,18 +132,19 @@ async function _requireRole(req, res, ...roles) {
 
 /* Derive scoped school list for the requesting user */
 async function _userSchools(user, overrideSchool = '') {
-  if (user.role === 'admin') {
-    return overrideSchool ? [overrideSchool] : (await _ddb.getAllSchools()).map(r => r.school);
-  }
-  if (overrideSchool) {
-    // Non-admins may narrow to one school, but only within their own scope.
-    // Same school-name normalisation as everywhere else, so a spelling that
-    // differs only in case, spaces or punctuation still resolves.
-    const want = _match.normSchool(overrideSchool);
-    const hit = (user.schools || []).find(s => _match.normSchool(s) === want);
-    return hit ? [hit] : [];
-  }
-  return user.schools;
+  const all = user.role === 'admin' ? (await _ddb.getAllSchools()).map(r => r.school) : (user.schools || []);
+  if (!overrideSchool) return all;
+  // One school, or a school group ("A" = its branches A1, A2, A3), always
+  // within the user's own scope. School names compare by normSchool, so a
+  // spelling that differs only in case, spaces or punctuation still resolves.
+  const want = _match.normSchool(overrideSchool);
+  const hit = all.find(s => _match.normSchool(s) === want);
+  const groups = await _ddb.getSchoolGroups();
+  const branches = all.filter(s => _match.normSchool(groups.get(_match.normSchool(s)) || '') === want);
+  if (branches.length) return hit && !branches.includes(hit) ? [hit, ...branches] : branches;
+  if (hit) return [hit];
+  // An admin may name a school that has no students yet (registry only).
+  return user.role === 'admin' ? [overrideSchool] : [];
 }
 
 /* Extra per-user restriction inside their schools (fine-grained permissions),
@@ -235,11 +236,13 @@ async function handle(req, res) {
     if (method === 'GET'  && url === '/api/dashboard/breakdown')       return await _breakdown(req, res);
     if (method === 'GET'  && url === '/api/dashboard/drill')           return await _drill(req, res);
     if (method === 'GET'  && url === '/api/dashboard/alerts')          return await _alerts(req, res);
+    if (method === 'GET'  && url === '/api/dashboard/school-report')   return await _schoolReport(req, res);
     if (method === 'GET'  && url === '/api/dashboard/school-summary')  return await _schoolSummary(req, res);
     if (method === 'GET'  && url === '/api/dashboard/pulse')           return await _pulse(req, res);
     if (method === 'GET'  && url === '/api/dashboard/flow')            return await _flow(req, res);
     if (method === 'GET'  && url === '/api/dashboard/school-names')    return await _schoolNamesGet(req, res);
     if (method === 'POST' && url === '/api/dashboard/schools/merge')   return await _schoolsMerge(req, res);
+    if (method === 'POST' && url === '/api/dashboard/schools/group')   return await _schoolsGroup(req, res);
     if (method === 'GET'  && url === '/api/dashboard/settings')        return await _getSettings(req, res);
     if (method === 'PUT'  && url === '/api/dashboard/settings')        return await _putSettings(req, res);
 
@@ -824,7 +827,7 @@ async function _createUser(req, res) {
     await _ddb.auditLog({ userId: user.id, userEmail: user.email, action: 'create_user', target: email, detail: `role=${role}` });
     _json(res, 201, { ok: true, id });
   } catch (e) {
-    if (e.message.includes('UNIQUE')) return _json(res, 409, { error: 'Email already exists' });
+    if (e && e.code === '23505') return _json(res, 409, { error: 'Email already exists' });
     throw e;
   }
 }
@@ -836,7 +839,14 @@ async function _updateUser(req, res) {
   if (!id) return _json(res, 400, { error: 'Invalid user id' });
   const body = await _readBody(req);
   if (body.permissions === null || body.permissions === undefined) delete body.permissions;
-  await _ddb.updateUser({ id, ...body });
+  if (body.role !== undefined && !['counsellor', 'management', 'admin'].includes(body.role)) {
+    return _json(res, 400, { error: 'role must be counsellor | management | admin' });
+  }
+  try { await _ddb.updateUser({ id, ...body }); }
+  catch (e) {
+    if (e && e.code === '23505') return _json(res, 409, { error: 'Email already exists' });
+    throw e;
+  }
   await _ddb.auditLog({ userId: user.id, userEmail: user.email, action: 'update_user', target: String(id) });
   _json(res, 200, { ok: true });
 }
@@ -1210,13 +1220,18 @@ async function _catalogue(req, res) {
   try {
     const schools = await _userSchools(user);
     const dims = await _ddb.getDimensions();
+    // The group each school belongs to, so school pickers show merged and
+    // grouped schools the same way on every dashboard.
+    const gidx = _ddb.groupIndex(schools, await _ddb.getSchoolGroups());
+    const school_groups = {};
+    for (const sc of schools) { const g = gidx.get(_match.normSchool(sc)); if (g && g.grouped) school_groups[sc] = g.org; }
     _json(res, 200, {
       dimensions: Object.entries(dims).map(([id, d]) => ({ id, label: d.label, question: d.question, multi: !!d.multi, population: d.population })),
       glossary: await _ddb.getGlossary(),
       settings_schema: _ddb.SETTINGS_SCHEMA,
       insight_metrics: _assistant.metricCatalogue(),
       ai_enabled: _assistant.aiEnabled(),
-      schools,
+      schools, school_groups,
       can_edit_settings: user.role !== 'counsellor',
       // Admins are told when the server needs a restart to run the code on disk.
       restart_needed: user.role === 'admin' && restartNeeded(),
@@ -1330,6 +1345,20 @@ async function _schoolNamesGet(req, res) {
   catch (e) { _err(res, e, 'school-names'); }
 }
 /* Merge school names into one school (permanent; see dashboard-db mergeSchools). */
+async function _schoolsGroup(req, res) {
+  const user = await _requireRole(req, res, 'admin');
+  if (!user) return;
+  const b = await _readBody(req, 64 * 1024);
+  if (!b || !Array.isArray(b.names) || !b.names.length || b.names.length > MERGE_MAX_NAMES) {
+    return _json(res, 400, { error: `Tick between 1 and ${MERGE_MAX_NAMES} schools.` });
+  }
+  try {
+    const r = await _ddb.groupSchools({ names: b.names.map(String), group: b.group, userId: user.id });
+    await _ddb.auditLog({ userId: user.id, userEmail: user.email, action: 'group_schools', target: r.group || '(none)',
+      detail: `${r.group ? 'Grouped under ' + r.group : 'Removed from their group'}: ${b.names.slice(0, 50).map(x => String(x).slice(0, 120)).join(', ')}` });
+    _json(res, 200, Object.assign({ ok: true }, r));
+  } catch (e) { _err(res, e, 'group-schools'); }
+}
 async function _schoolsMerge(req, res) {
   const user = await _requireRole(req, res, 'admin');
   if (!user) return;
@@ -1338,7 +1367,7 @@ async function _schoolsMerge(req, res) {
     return _json(res, 400, { error: `Tick between 1 and ${MERGE_MAX_NAMES} school names.` });
   }
   try {
-    const r = await _ddb.mergeSchools({ names: b.names.map(String), school: b.school, group: b.group, userId: user.id });
+    const r = await _ddb.mergeSchools({ names: b.names.map(String), school: b.school, userId: user.id });
     await _ddb.auditLog({ userId: user.id, userEmail: user.email, action: 'merge_schools', target: r.school,
       detail: `Merged ${b.names.slice(0, 50).map(String).map(x => x.slice(0, 120)).join(', ')} into ${r.school}`
         + `${r.group ? ` (part of ${r.group})` : ''}; ${r.students_moved} student record(s) changed` });
@@ -1381,6 +1410,22 @@ async function _putSettings(req, res) {
   } catch (e) { _err(res, e, 'settings-put'); }
 }
 
+/* Data for the school PowerPoint report (admin). One school or branch at a
+   time; the deck is drawn in the browser (js/dashboard-school-ppt.js). */
+async function _schoolReport(req, res) {
+  const user = await _requireRole(req, res, 'admin');
+  if (!user) return;
+  try {
+    const qs = _qs(req);
+    const want = _match.normSchool(qs.get('school'));
+    if (!want) return _json(res, 400, { error: 'Choose a school.' });
+    const school = (await _ddb.getAllSchools()).map(r => r.school).find(sc => _match.normSchool(sc) === want);
+    if (!school) return _json(res, 404, { error: 'No students are registered for that school.' });
+    const y = String(qs.get('year') || '').trim();
+    if (y && y !== 'all' && !/^\d{4}$/.test(y)) return _json(res, 400, { error: 'year must be "all" or a four-digit academic start year, e.g. 2026.' });
+    _json(res, 200, await _ddb.getSchoolReport(school, { year: y === 'all' ? 'all' : y ? Number(y) : null }));
+  } catch (e) { _err(res, e, 'school-report'); }
+}
 /* ── AI Programme Intelligence ─────────────────────────────────────── */
 async function _insights(req, res) {
   const user = await _requireRole(req, res);

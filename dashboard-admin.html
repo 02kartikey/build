@@ -689,7 +689,9 @@ Please log in and complete all four modules at your earliest convenience. It tak
 let _token=localStorage.getItem('admin_token')||'';
 let _user=null,_students=[],_users=[];
 let _remTargets=[],_stuSel=new Set();
-let _allSchoolNames=[],_chipSchools=[];
+let _chipSchools=[],_schoolDir={names:[],groups:[],merged:{}};
+// School-name key matching the server's normSchool (case, spaces, punctuation ignored).
+const _schKey=s=>String(s||'').toLowerCase().replace(/[^a-z0-9]+/g,'');
 let _curSection='dashboard',_debTimers={};
 let _curStuId=null,_curStuTags=[],_curReport=null;
 let _editUserId=null,_editSchRegId=null,_parsedRows=[];
@@ -799,19 +801,11 @@ async function initApp(){
   try{
     await NM.mountScopeSwitch(document.getElementById('nm-scope-host'));
     show('dashboard');
-    await NM.mountInsights(document.getElementById('nm-insights'),{aiIntro:'Written on request from the numbers you choose, across every school, and kept until they change. No student names are sent.'});
+    await NM.mountInsights(document.getElementById('nm-insights'),{ppt:true,aiIntro:'Written on request from the numbers you choose, across every school, and kept until they change. No student names are sent.'});
     NM.mountAssistant();
   }catch(e){toast(e.message,'error');}
-  _allSchoolNames=[...new Set([..._allSchoolNames,...(NM.cat.schools||[])])].sort();
   loadStudents();loadUsers();
   NM.fillClassSelect(document.getElementById('stu-class'));
-  // Pre-load school registry names for user-modal suggestions
-  _api('GET','/api/dashboard/schools-registry').then(({schools})=>{
-    if(schools&&schools.length){
-      const rn=schools.filter(s=>s.active!==0&&s.active!==false).map(s=>s.name);
-      _allSchoolNames=[...new Set([...rn,..._allSchoolNames])].sort();
-    }
-  }).catch(()=>{});
   // Pre-load pending query count for the sidebar badge
   _api('GET','/api/dashboard/queries?limit=1').then(({pending})=>{
     const nb=document.getElementById('queries-nb');
@@ -861,12 +855,12 @@ async function loadStudents(keepPage){
   const cls=document.getElementById('stu-class').value;const status=document.getElementById('stu-status').value;
   const wrap=document.getElementById('stu-wrap');wrap.innerHTML='<div class="empty"><div class="spinner spd"></div></div>';
   try{
-    // School dropdown from the FULL school list, not from the current page of rows
-    if(document.getElementById('stu-school').options.length<=1){
-      let names=_allSchoolNames;
-      if(!names||!names.length){try{const{schools}=await _api('GET','/api/dashboard/schools');names=schools.map(s=>s.school).sort();_allSchoolNames=names;}catch{names=[];}}
-      document.getElementById('stu-school').innerHTML='<option value="">All schools</option>'+names.map(s=>'<option value="'+_esc(s)+'"'+(s===school?' selected':'')+'>'+_esc(s)+'</option>').join('');
-    }
+    // School dropdown: the same choices as the top-bar picker (school groups
+    // included), from the catalogue, which is reloaded after a merge or a
+    // grouping, so old names never linger here.
+    const opts='<option value="">All schools</option>'+NM.schoolOptions(NM.cat.schools||[]);
+    const sel=document.getElementById('stu-school');
+    if(sel.dataset.opts!==opts){sel.innerHTML=opts;sel.dataset.opts=opts;}
     if(document.getElementById('stu-school').value!==school)document.getElementById('stu-school').value=school;
     const params=new URLSearchParams({limit:STU_PAGE_SIZE,offset:_stuPage*STU_PAGE_SIZE});
     if(q)params.set('search',q);if(school)params.set('school',school);if(cls)params.set('class',cls);if(status)params.set('status',status);
@@ -1165,7 +1159,7 @@ function renderUsers(){
       +'<td><div style="font-size:13px;font-weight:600;color:var(--ink)">'+_esc(u.name)+'</div><div style="font-size:10.5px;color:var(--ink5);margin-top:1px">ID: '+u.id+'</div></td>'
       +'<td style="font-family:var(--mono);font-size:11px;color:var(--ink5)">'+_esc(u.email)+'</td>'
       +'<td><span class="badge b-'+u.role+'">'+u.role+'</span></td>'
-      +'<td style="font-size:11.5px;color:var(--ink4);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+_esc((u.schools||[]).join(', '))+'">'+(_esc((u.schools||[]).join(', '))||'—')+'</td>'
+      +'<td style="font-size:11.5px;color:var(--ink4);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+_esc(_schoolsTitle(u))+'">'+(_esc(_schoolsCell(u))||'—')+'</td>'
       +'<td><span class="badge '+(u.active!==false?'b-active':'b-inactive')+'">'+(u.active!==false?'● Active':'○ Inactive')+'</span></td>'
       +'<td style="font-size:11px;font-weight:600;color:'+loginCol+'">'+loginLbl+'</td>'
       +'<td><div style="display:flex;gap:5px;flex-wrap:wrap">'
@@ -1185,14 +1179,46 @@ function openUserModal(userId){
   document.getElementById('um-chips').innerHTML='';toggleSchoolField();
   if(isEdit){const u=_users.find(x=>x.id===userId);if(u){document.getElementById('um-name').value=u.name;document.getElementById('um-email').value=u.email;document.getElementById('um-role').value=u.role;document.getElementById('um-active').checked=!!u.active;_chipSchools=[...(u.schools||[])];_renderChips();toggleSchoolField();}}
   _renderSugg();openModal('user-modal');
+  // Fresh every time, so a merge or a new group shows here at once.
+  _api('GET','/api/dashboard/school-names').then(d=>{_schoolDir={names:d.names||[],groups:d.groups||[],merged:d.merged||{}};_chipSchools=_chipSchools.map(c=>_chipInfo(c).label);_renderChips();_renderSugg();}).catch(()=>{});
+}
+// Users table: a group shows with its branch count; the tooltip lists the branches.
+function _schoolsCell(u){return (u.schools||[]).map(s=>{const b=(u.groups||{})[s];return b?s+' (group · '+b.length+' branch'+(b.length===1?'':'es')+')':s;}).join(', ');}
+function _schoolsTitle(u){return (u.schools||[]).map(s=>{const b=(u.groups||{})[s];return b?s+': '+b.join(', '):s;}).join('\n');}
+// What a chip stands for: a group (all its branches), a known school (a merged-away
+// spelling becomes the school it was merged into), or a name with no students yet.
+function _chipInfo(name){
+  const m=_schoolDir.merged[_schKey(name)];if(m)name=m;
+  const k=_schKey(name);
+  const g=_schoolDir.groups.find(x=>_schKey(x)===k);
+  if(g)return{label:g,note:'group · '+_schoolDir.names.filter(n=>n.group===g).length+' branches',group:true};
+  const n=_schoolDir.names.find(x=>x.key===k);
+  if(n)return{label:n.name,note:n.group?'part of '+n.group:''};
+  return{label:name,note:_schoolDir.names.length?'no students yet':''};
 }
 function toggleSchoolField(){document.getElementById('um-school-wrap').style.display=document.getElementById('um-role').value==='admin'?'none':'';}
-function _renderChips(){document.getElementById('um-chips').innerHTML=_chipSchools.map(s=>'<div class="sch-chip">'+_esc(s)+'<button onclick="removeChip('+_jsArg(s)+')">×</button></div>').join('');}
-function _renderSugg(){const wrap=document.getElementById('um-sugg');if(!_allSchoolNames.length){wrap.innerHTML='';return;}wrap.innerHTML='<div style="font-size:11px;color:var(--ink5);margin-bottom:5px">Known schools:</div><div style="display:flex;flex-wrap:wrap;gap:4px">'+_allSchoolNames.map(s=>'<button class="btn btn-outline btn-xs" onclick="addSchByName('+_jsArg(s)+')">'+_esc(s)+'</button>').join('')+'</div>';}
+function _renderChips(){document.getElementById('um-chips').innerHTML=_chipSchools.map(s=>{const i=_chipInfo(s);return '<div class="sch-chip"'+(i.group?' style="font-weight:700"':'')+'>'+_esc(i.label)+(i.note?' <span style="font-weight:400;color:var(--ink5)">· '+_esc(i.note)+'</span>':'')+'<button onclick="removeChip('+_jsArg(s)+')">×</button></div>';}).join('');}
+function _renderSugg(){
+  const wrap=document.getElementById('um-sugg'),d=_schoolDir;
+  if(!d.names.length&&!d.groups.length){wrap.innerHTML='';return;}
+  const has=n=>_chipSchools.some(c=>_schKey(c)===_schKey(n));
+  const btn=(n,label,bold)=>'<button class="btn btn-outline btn-xs"'+(has(n)?' disabled':'')+(bold?' style="font-weight:700"':'')+' onclick="addSchByName('+_jsArg(n)+')">'+_esc(label)+'</button>';
+  const row=(items)=>'<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px">'+items.join('')+'</div>';
+  let h='<div style="font-size:11px;color:var(--ink5);margin-bottom:5px">Assigning a group gives every branch in it, including branches added later.</div>';
+  for(const g of d.groups){
+    const br=d.names.filter(n=>n.group===g);
+    h+='<div style="font-size:11px;font-weight:700;color:var(--ink3);margin:4px 0">'+_esc(g)+'</div>'+row([btn(g,'Whole group ('+br.length+' branch'+(br.length===1?'':'es')+')',true)].concat(br.map(n=>btn(n.name,n.name))));
+  }
+  const solo=d.names.filter(n=>!n.group);
+  if(solo.length)h+='<div style="font-size:11px;font-weight:700;color:var(--ink3);margin:4px 0">'+(d.groups.length?'Other schools':'Schools')+'</div>'+row(solo.map(n=>btn(n.name,n.name)));
+  wrap.innerHTML=h;
+}
 function addSchoolChip(e){if(e.key==='Enter'){e.preventDefault();addSchoolChipBtn();}}
-function addSchoolChipBtn(){const inp=document.getElementById('um-sch-inp');const val=inp.value.trim();if(!val||_chipSchools.includes(val))return;_chipSchools.push(val);_renderChips();inp.value='';}
-function addSchByName(name){if(!_chipSchools.includes(name)){_chipSchools.push(name);_renderChips();}}
-function removeChip(name){_chipSchools=_chipSchools.filter(s=>s!==name);_renderChips();}
+// A typed name that matches a known school or group (ignoring case, spaces and
+// punctuation) is added under its stored spelling.
+function addSchoolChipBtn(){const inp=document.getElementById('um-sch-inp');const val=inp.value.trim();if(!val)return;addSchByName(_chipInfo(val).label);inp.value='';}
+function addSchByName(name){if(!_chipSchools.some(c=>_schKey(c)===_schKey(name))){_chipSchools.push(name);_renderChips();_renderSugg();}}
+function removeChip(name){_chipSchools=_chipSchools.filter(s=>s!==name);_renderChips();_renderSugg();}
 async function saveUser(){
   const name=document.getElementById('um-name').value.trim(),email=document.getElementById('um-email').value.trim(),pass=document.getElementById('um-pass').value,role=document.getElementById('um-role').value,active=document.getElementById('um-active').checked,schools=role==='admin'?[]:_chipSchools;
   if(!name||!email){toast('Name and email required.','error');return;}
@@ -1308,7 +1334,7 @@ function exportCsv(){const school=NM.scope.school||'',cls=document.getElementByI
 function loadSchoolsReg(){NM.mountSchoolRegistry(document.getElementById('nm-registry'));}
 function openSchoolRegModal(){_editSchRegId=null;document.getElementById('sr-title').textContent='Add School';['sr-name','sr-city','sr-state'].forEach(id=>document.getElementById(id).value='');openModal('school-reg-modal');}
 function editSchoolReg(id,btn){_editSchRegId=id;document.getElementById('sr-title').textContent='Edit School';document.getElementById('sr-name').value=btn.dataset.name||'';document.getElementById('sr-city').value=btn.dataset.city||'';document.getElementById('sr-state').value=btn.dataset.state||'';openModal('school-reg-modal');}
-async function saveSchoolReg(){const name=document.getElementById('sr-name').value.trim();if(!name){toast('School name required.','error');return;}setLoad('sr-lbl','sr-sp','sr-save',true);try{await _api('POST','/api/dashboard/schools-registry',{id:_editSchRegId,name,city:document.getElementById('sr-city').value.trim(),state:document.getElementById('sr-state').value.trim()});toast(_editSchRegId?'School updated.':'School added.','success');if(!_allSchoolNames.includes(name))_allSchoolNames=[...new Set([..._allSchoolNames,name])].sort();closeModal('school-reg-modal');loadSchoolsReg();}catch(e){toast('Error: '+e.message,'error');}finally{setLoad('sr-lbl','sr-sp','sr-save',false);}
+async function saveSchoolReg(){const name=document.getElementById('sr-name').value.trim();if(!name){toast('School name required.','error');return;}setLoad('sr-lbl','sr-sp','sr-save',true);try{await _api('POST','/api/dashboard/schools-registry',{id:_editSchRegId,name,city:document.getElementById('sr-city').value.trim(),state:document.getElementById('sr-state').value.trim()});toast(_editSchRegId?'School updated.':'School added.','success');closeModal('school-reg-modal');loadSchoolsReg();}catch(e){toast('Error: '+e.message,'error');}finally{setLoad('sr-lbl','sr-sp','sr-save',false);}
 }
 function confirmDelSchReg(id,btn){const name=(btn&&btn.dataset.name)||String(id);document.getElementById('cf-title').textContent='Delete "'+name+'"?';document.getElementById('cf-body').textContent='Removes from registry. Existing students are unaffected.';document.getElementById('cf-ok').onclick=async()=>{closeConfirm();try{await _api('DELETE','/api/dashboard/schools-registry/'+id);loadSchoolsReg();toast('Deleted.','success');}catch(e){toast('Error: '+e.message,'error');}};document.getElementById('conf-ov').classList.add('open');}
 
@@ -1539,5 +1565,6 @@ async function saveQueryUpdate() {
 })();
 </script>
 <script type="module" src="./js/dashboard-report-pdf.js"></script>
+<script type="module" src="./js/dashboard-school-ppt.js"></script>
 </body>
 </html>
