@@ -17,13 +17,16 @@
    Labels for parts, levels, SEAA groups and target standings come from the
    report payload (parameters, bands, seaa_levels, standings), not from here.
 
+   Library: PptxGenJS, self-hosted in js/vendor/ (loaded on first use).
+
    Exposes NM.downloadSchoolPpt(); js/dashboard-insights.js shows the button.
    ═══════════════════════════════════════════════════════════ */
 
 import { CPI_AREAS } from './engine/cpi.js';
 
-const PPTX_SRC = 'https://cdnjs.cloudflare.com/ajax/libs/pptxgenjs/3.12.0/pptxgen.bundle.js';
-const JSZIP_SRC = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';   // same copy the PDF ZIP export uses
+// PptxGenJS 3.12.0 (MIT), served by this app: cdnjs does not host it. The
+// bundle also defines window.JSZip, used to re-pack the file below.
+const PPTX_SRC = './js/vendor/pptxgen.bundle.js';
 const LOGO_SRC = './assets/numind-logo.png';
 const LOGO_RATIO = 772 / 250;           // width / height of the logo file
 const FONT = 'Calibri';
@@ -116,8 +119,8 @@ function _script(src, global) {
     _libs.set(src, new Promise((resolve, reject) => {
       const s = document.createElement('script');
       s.src = src;
-      s.onload = () => window[global] ? resolve(window[global]) : reject(new Error('A report library did not load.'));
-      s.onerror = () => { _libs.delete(src); reject(new Error('Could not load the report library. Check the internet connection and try again.')); };
+      s.onload = () => window[global] ? resolve(window[global]) : reject(new Error('The PowerPoint library did not start. Reload the page and try again.'));
+      s.onerror = () => { _libs.delete(src); s.remove(); reject(new Error('Could not load the PowerPoint library. Reload the page and try again.')); };
       document.head.appendChild(s);
     }));
   }
@@ -731,7 +734,8 @@ function slideNextSteps(d, r) {
 
 /* ── build + download ───────────────────────────────────────────── */
 async function buildDeck(r, { ai } = {}) {
-  const [Pptx, JSZip, logo] = await Promise.all([_script(PPTX_SRC, 'PptxGenJS'), _script(JSZIP_SRC, 'JSZip'), _logo().catch(() => null)]);
+  const [Pptx, logo] = await Promise.all([_script(PPTX_SRC, 'PptxGenJS'), _logo().catch(() => null)]);
+  const JSZip = window.JSZip;
   const d = makeDeck(Pptx, r, logo);
   const school = r.group || r.school, branch = r.group ? r.school : null;
   const named = branch ? `${school} — ${branch}` : school;
